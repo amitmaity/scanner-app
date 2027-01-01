@@ -1,11 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { DEFAULT_FILTER, type Page } from '../types'
+import { makePage as basePage, makeText } from '../test/fixtures'
+import type { Page } from '../types'
 
 const pdfInstance = {
   addPage: vi.fn(),
   addImage: vi.fn(),
+  setFont: vi.fn(),
+  setFontSize: vi.fn(),
+  getTextWidth: vi.fn(() => 50),
+  text: vi.fn(),
   output: vi.fn(() => new Blob(['%PDF'], { type: 'application/pdf' })),
-  internal: { pageSize: { getWidth: () => 595, getHeight: () => 842 } },
 }
 const jsPDFConstructor = vi.fn(() => pdfInstance)
 
@@ -33,7 +37,10 @@ import {
   canShareFormat,
   downloadBlob,
   downloadFiles,
+  joinPageText,
+  paperFor,
   sanitizeFilename,
+  toPdfText,
 } from './export'
 
 function jpeg(content = 'jpeg-bytes'): Blob {
@@ -41,17 +48,10 @@ function jpeg(content = 'jpeg-bytes'): Blob {
 }
 
 function makePage(id: string, processed: Blob | null = jpeg()): Page {
-  return {
-    id,
-    originalBlob: jpeg('original'),
-    corners: [],
-    filter: { ...DEFAULT_FILTER },
-    processedBlob: processed,
-    thumbnailBlob: null,
-    thumbnailUrl: null,
-    createdAt: 1,
-  }
+  return basePage(id, { originalBlob: jpeg('original'), processedBlob: processed })
 }
+
+const OPTIONS = { pageSize: 'a4', quality: 'best', searchable: false } as const
 
 function makeImg(width = 100, height = 200): HTMLImageElement {
   return { naturalWidth: width, naturalHeight: height } as HTMLImageElement
@@ -60,10 +60,13 @@ function makeImg(width = 100, height = 200): HTMLImageElement {
 describe('export', () => {
   beforeEach(() => {
     vi.mocked(blobToImage).mockReset().mockResolvedValue(makeImg())
-    vi.mocked(canvasToBlob).mockReset().mockResolvedValue(new Blob(['png'], { type: 'image/png' }))
+    vi.mocked(canvasToBlob)
+      .mockReset()
+      .mockResolvedValue(new Blob(['png'], { type: 'image/png' }))
     jsPDFConstructor.mockClear()
     pdfInstance.addPage.mockClear()
     pdfInstance.addImage.mockClear()
+    pdfInstance.text.mockClear()
     vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:fake')
     vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined)
     HTMLAnchorElement.prototype.click = vi.fn()
@@ -76,7 +79,7 @@ describe('export', () => {
 
   describe('buildPdf', () => {
     it('embeds each saved JPEG as-is, one page per scan', async () => {
-      const file = await buildPdf([makePage('a'), makePage('b')], 'scan')
+      const file = await buildPdf([makePage('a'), makePage('b')], 'scan', OPTIONS)
 
       expect(file.name).toBe('scan.pdf')
       expect(file.blob.type).toBe('application/pdf')
@@ -92,11 +95,57 @@ describe('export', () => {
     it('uses landscape pages for wide scans', async () => {
       vi.mocked(blobToImage).mockResolvedValue(makeImg(300, 100))
 
-      await buildPdf([makePage('a')], 'scan')
+      await buildPdf([makePage('a')], 'scan', OPTIONS)
 
       expect(jsPDFConstructor).toHaveBeenCalledWith(
         expect.objectContaining({ orientation: 'landscape' }),
       )
+    })
+
+    it('re-encodes pages when a smaller file is asked for', async () => {
+      vi.mocked(canvasToBlob).mockResolvedValue(jpeg('smaller'))
+
+      await buildPdf([makePage('a')], 'scan', { ...OPTIONS, quality: 'small' })
+
+      const [data] = pdfInstance.addImage.mock.calls[0] as unknown as [Uint8Array]
+      expect(new TextDecoder().decode(data)).toBe('smaller')
+      expect(canvasToBlob).toHaveBeenCalledWith(expect.anything(), 'image/jpeg', 0.55)
+    })
+
+    it('lays invisible words over the page, stretched to the printed width', async () => {
+      const page = { ...makePage('a'), text: makeText('Invoice') }
+
+      await buildPdf([page], 'scan', { ...OPTIONS, pageSize: 'fit', searchable: true })
+
+      // A 100×200 scan fills a page 420.945×841.89 pt; the word box is 0.15×0.02 of it.
+      const [text, x, y, options] = pdfInstance.text.mock.calls[0] as unknown as [
+        string,
+        number,
+        number,
+        { renderingMode: string; horizontalScale: number },
+      ]
+      expect(text).toBe('Invoice ')
+      expect(x).toBeCloseTo(42.09, 1)
+      expect(y).toBeCloseTo(841.89 * 0.12, 1)
+      expect(options.renderingMode).toBe('invisible')
+      expect(options.horizontalScale).toBeCloseTo((420.945 * 0.15) / 50, 3)
+    })
+
+    it('puts the words of a line on one baseline', async () => {
+      const text = makeText('Page One')
+      // The "g" in "Page" hangs below the line, so its box reaches lower.
+      text.lines[0].words[0].height = 0.03
+
+      await buildPdf([{ ...makePage('a'), text }], 'scan', { ...OPTIONS, searchable: true })
+
+      const baselines = pdfInstance.text.mock.calls.map((call) => (call as unknown[])[2])
+      expect(baselines).toHaveLength(2)
+      expect(baselines[0]).toBe(baselines[1])
+    })
+
+    it('leaves the text out unless asked for it', async () => {
+      await buildPdf([{ ...makePage('a'), text: makeText('Invoice') }], 'scan', OPTIONS)
+      expect(pdfInstance.text).not.toHaveBeenCalled()
     })
 
     it('names the failing PDF page', async () => {
@@ -104,10 +153,42 @@ describe('export', () => {
         .mockResolvedValueOnce(makeImg())
         .mockRejectedValueOnce(new Error('decode failed'))
 
-      await expect(buildPdf([makePage('a'), makePage('b')], 'scan')).rejects.toMatchObject({
-        code: 'EXPORT_FAILED',
-        message: 'Failed to export page 2 of 2.',
-      })
+      await expect(buildPdf([makePage('a'), makePage('b')], 'scan', OPTIONS)).rejects.toMatchObject(
+        {
+          code: 'EXPORT_FAILED',
+          message: 'Failed to export page 2 of 2.',
+        },
+      )
+    })
+  })
+
+  describe('paperFor', () => {
+    it('turns paper to match the scan', () => {
+      expect(paperFor('letter', { width: 100, height: 200 })).toEqual([612, 792])
+      expect(paperFor('letter', { width: 200, height: 100 })).toEqual([792, 612])
+    })
+
+    it('keeps the scan’s own shape for "fit"', () => {
+      const [width, height] = paperFor('fit', { width: 100, height: 400 })
+      expect(height / width).toBeCloseTo(4)
+    })
+  })
+
+  describe('toPdfText', () => {
+    it('keeps Western European text and simplifies the rest', () => {
+      expect(toPdfText('Café “naïve” – €5')).toBe('Café “naïve” – €5')
+      expect(toPdfText('ﬁnal Łódź')).toBe('final ódz')
+      expect(toPdfText('漢字')).toBe('')
+    })
+  })
+
+  describe('text export', () => {
+    it('gives a single page’s text as it is, and labels several', () => {
+      const first = { ...makePage('a'), text: makeText('Hello') }
+      expect(joinPageText([first])).toBe('Hello')
+      expect(joinPageText([first, makePage('b')])).toBe(
+        'Page 1\n\nHello\n\n\nPage 2\n\n(No text found)',
+      )
     })
   })
 

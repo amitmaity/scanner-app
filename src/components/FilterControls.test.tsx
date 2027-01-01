@@ -11,6 +11,7 @@ function setup(overrides: Partial<Parameters<typeof FilterControls>[0]> = {}) {
     onApply: vi.fn(),
     onSave: vi.fn(),
     onRetake: vi.fn(),
+    onCancel: vi.fn(),
     onBackToCrop: vi.fn(),
     isEditing: false,
     isProcessing: false,

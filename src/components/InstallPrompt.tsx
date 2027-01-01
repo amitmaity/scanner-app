@@ -72,7 +72,7 @@ export function InstallPrompt() {
 
   if (showIosHint) {
     return (
-      <div className="install-banner install-banner-ios">
+      <div className="install-banner">
         <div className="install-banner-text">
           <strong>Install on iPhone/iPad</strong>
           <span>Tap Share, then &ldquo;Add to Home Screen&rdquo; to install and use offline.</span>

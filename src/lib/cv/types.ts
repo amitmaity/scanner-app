@@ -19,6 +19,24 @@ export interface OpenCvModule {
   contourArea: (contour: CvMat) => number
   arcLength: (curve: CvMat, closed: boolean) => number
   approxPolyDP: (curve: CvMat, approxCurve: CvMat, epsilon: number, closed: boolean) => void
+  convexHull: (points: CvMat, hull: CvMat) => void
+  getStructuringElement: (shape: number, ksize: unknown) => CvMat
+  dilate: (src: CvMat, dst: CvMat, kernel: CvMat) => void
+  medianBlur: (src: CvMat, dst: CvMat, ksize: number) => void
+  threshold: (src: CvMat, dst: CvMat, thresh: number, maxValue: number, type: number) => number
+  resize: (
+    src: CvMat,
+    dst: CvMat,
+    dsize: unknown,
+    fx: number,
+    fy: number,
+    interpolation: number,
+  ) => void
+  split: (src: CvMat, channels: CvMatVector) => void
+  max: (src1: CvMat, src2: CvMat, dst: CvMat) => void
+  /** `scale * src1 / src2` for each channel. */
+  divide: (src1: CvMat, src2: CvMat, dst: CvMat, scale: number) => void
+  inpaint: (src: CvMat, mask: CvMat, dst: CvMat, radius: number, flags: number) => void
   getPerspectiveTransform: (src: CvMat, dst: CvMat) => CvMat
   warpPerspective: (
     src: CvMat,
@@ -29,9 +47,6 @@ export interface OpenCvModule {
     borderMode?: number,
     borderValue?: unknown,
   ) => void
-  /** OpenCV.js builds expose CLAHE as a class; the factory exists only in some. */
-  CLAHE?: new (clipLimit: number, tileGridSize: unknown) => CvClahe
-  createCLAHE?: (clipLimit: number, tileGridSize: unknown) => CvClahe
   adaptiveThreshold: (
     src: CvMat,
     dst: CvMat,
@@ -41,23 +56,25 @@ export interface OpenCvModule {
     blockSize: number,
     C: number,
   ) => void
-  split: (src: CvMat, mv: CvMatVector) => void
-  merge: (mv: CvMatVector, dst: CvMat) => void
   /** Turns a thrown C++ exception pointer into its message. */
   exceptionFromPtr?: (ptr: number) => { msg: string }
   COLOR_RGBA2GRAY: number
   COLOR_GRAY2RGBA: number
   COLOR_RGBA2RGB: number
   COLOR_RGB2RGBA: number
-  COLOR_RGB2Lab: number
-  COLOR_Lab2RGB: number
+  COLOR_RGB2GRAY: number
   CV_32FC2: number
   RETR_LIST: number
   CHAIN_APPROX_SIMPLE: number
   INTER_LINEAR: number
+  INTER_AREA: number
   BORDER_CONSTANT: number
   ADAPTIVE_THRESH_GAUSSIAN_C: number
   THRESH_BINARY: number
+  THRESH_BINARY_INV: number
+  THRESH_OTSU: number
+  MORPH_RECT: number
+  INPAINT_TELEA: number
   onRuntimeInitialized?: () => void
 }
 
@@ -66,17 +83,12 @@ export interface CvMat {
   cols: number
   data: Uint8Array
   data32S: Int32Array
+  copyTo: (dst: CvMat) => void
   delete: () => void
 }
 
 export interface CvMatVector {
   size: () => number
   get: (index: number) => CvMat
-  set: (index: number, value: CvMat) => void
-  delete: () => void
-}
-
-export interface CvClahe {
-  apply: (src: CvMat, dst: CvMat) => void
   delete: () => void
 }

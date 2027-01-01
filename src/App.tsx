@@ -1,11 +1,18 @@
 import { useEffect, useRef, useState } from 'react'
 import { CameraCapture } from './components/CameraCapture'
+import { ContactDialog } from './components/ContactDialog'
 import { CropEditor } from './components/CropEditor'
 import { ExportDialog } from './components/ExportDialog'
 import { FilterControls } from './components/FilterControls'
+import { Icon } from './components/Icon'
 import { InstallPrompt } from './components/InstallPrompt'
+import { Library } from './components/Library'
+import { MarkupEditor } from './components/MarkupEditor'
 import { OfflineStatus } from './components/OfflineStatus'
 import { PageList } from './components/PageList'
+import { PageViewer } from './components/PageViewer'
+import { SettingsDialog } from './components/SettingsDialog'
+import { TextDialog } from './components/TextDialog'
 import { Toolbar } from './components/Toolbar'
 import {
   MAX_NAME_LENGTH,
@@ -13,52 +20,82 @@ import {
   selectCurrentDocument,
   useScannerStore,
 } from './state/store'
+import type { Page, ScanDocument } from './types'
 
 interface AppProps {
   offlineReady: boolean
 }
 
+/** What an open dialog is about. Pages are looked up by id so they stay current. */
+type Dialog =
+  | { kind: 'settings' }
+  | { kind: 'export' | 'text'; documentId: string; pageIds: string[] }
+  | { kind: 'contact'; documentId: string; pageIds: [string] }
+
 export default function App({ offlineReady }: AppProps) {
   const state = useScannerStore()
   const {
     step,
+    settings,
     documents,
     draftDocument,
     pendingCapture,
     editingPageId,
+    reviewPageId,
+    markup,
     previewBlob,
     workingFilter,
+    processingCount,
+    isImporting,
+    captureFailure,
+    bulk,
     isProcessing,
     isPreviewing,
     error,
     hydrate,
     preloadOpenCV,
+    updateSettings,
     newDocument,
     openDocument,
     goHome,
     startCapture,
     showPages,
+    reviewPage,
     retake,
+    retakePage,
+    cancelEdit,
     backToCrop,
     editPage,
     setPendingCapture,
+    addCaptures,
+    retryFailedCaptures,
+    discardFailedCaptures,
+    importFiles,
     updateCorners,
     confirmCrop,
     setFilter,
     applyEnhancement,
     savePage,
-    deletePage,
+    openMarkup,
+    saveMarkup,
+    rotatePages,
+    filterPages,
+    recognizePages,
+    deletePages,
     reorderPages,
     renameDocument,
+    copyDocuments,
     setError,
   } = state
 
-  const [showExport, setShowExport] = useState(false)
+  const [dialog, setDialog] = useState<Dialog | null>(null)
+  const [selection, setSelection] = useState<ReadonlySet<string> | null>(null)
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const prevStepRef = useRef(step)
 
   const currentDocument = selectCurrentDocument(state)
   const isDraft = draftDocument !== null && currentDocument === draftDocument
+  const pages = currentDocument?.pages ?? []
 
   useEffect(() => {
     void hydrate()
@@ -83,75 +120,103 @@ export default function App({ offlineReady }: AppProps) {
     if (step === 'enhance' && prevStepRef.current !== 'enhance') {
       void applyEnhancement()
     }
+    if (step !== 'pages') setSelection(null)
     prevStepRef.current = step
   }, [step, applyEnhancement])
 
-  const handleDeleteDocument = async (id: string) => {
-    if (!confirm('Delete this scan?')) return
-    await removeDocument(id)
+  const handleDeleteDocuments = async (ids: string[]) => {
+    const question = ids.length === 1 ? 'Delete this scan?' : `Delete these ${ids.length} scans?`
+    if (!confirm(`${question} This can’t be undone.`)) return
+    for (const id of ids) await removeDocument(id)
   }
 
+  const handleDeletePage = (pageId: string) => {
+    const index = pages.findIndex((p) => p.id === pageId)
+    const neighbour = pages[index + 1] ?? pages[index - 1]
+    if (neighbour) reviewPage(neighbour.id)
+    else showPages()
+    void deletePages([pageId])
+  }
+
+  const openPageDialog = (kind: 'export' | 'text', doc: ScanDocument, pageIds: string[]) =>
+    setDialog({ kind, documentId: doc.id, pageIds })
+
+  const dialogDocument =
+    dialog && dialog.kind !== 'settings'
+      ? documents.find((d) => d.id === dialog.documentId)
+      : undefined
+  const dialogPages: Page[] =
+    dialog && dialog.kind !== 'settings' && dialogDocument
+      ? dialogDocument.pages.filter((p) => dialog.pageIds.includes(p.id))
+      : []
+  const closeDialog = () => setDialog(null)
+
   return (
-    <div className="app">
+    <div className="app" data-step={step}>
       <InstallPrompt />
       <OfflineStatus offlineReady={offlineReady} />
       {step === 'home' && (
         <>
-          <Toolbar title="Scanner" />
-          <main className="home-screen">
-            <section className="hero">
-              <div className="hero-icon" aria-hidden="true">
-                <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
-                  <rect x="8" y="14" width="48" height="36" rx="4" stroke="currentColor" strokeWidth="3" />
-                  <circle cx="32" cy="32" r="10" stroke="currentColor" strokeWidth="3" />
-                  <path d="M20 10h24" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
-                </svg>
-              </div>
-              <h2>Document Scanner</h2>
-              <p>Capture, straighten, enhance, and export as images or PDF.</p>
-              <button type="button" className="btn btn-primary btn-large" onClick={newDocument}>
-                New scan
+          <Toolbar
+            title="Scanner"
+            rightAction={
+              <button
+                type="button"
+                className="btn btn-icon btn-clear"
+                onClick={() => setDialog({ kind: 'settings' })}
+                aria-label="Settings"
+              >
+                <Icon name="settings" />
               </button>
-            </section>
-
-            {documents.length > 0 && (
-              <section className="recent-scans">
-                <h3>Recent scans</h3>
-                <ul className="scan-list">
-                  {documents.map((doc) => (
-                    <li key={doc.id} className="scan-item">
-                      <button
-                        type="button"
-                        className="scan-item-main"
-                        onClick={() => openDocument(doc.id)}
-                      >
-                        <span className="scan-name">{doc.name}</span>
-                        <span className="scan-meta">
-                          {doc.pages.length} page{doc.pages.length !== 1 ? 's' : ''} ·{' '}
-                          {new Date(doc.updatedAt).toLocaleDateString()}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-icon danger"
-                        onClick={() => void handleDeleteDocument(doc.id)}
-                        aria-label={`Delete ${doc.name}`}
-                      >
-                        ×
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              </section>
-            )}
-          </main>
+            }
+          />
+          <Library
+            documents={documents}
+            sortOrder={settings.sortOrder}
+            processingCount={processingCount}
+            maxNameLength={MAX_NAME_LENGTH}
+            onSortChange={(sortOrder) => updateSettings({ sortOrder })}
+            onNewScan={newDocument}
+            onImport={(files) => void importFiles(files)}
+            onOpen={openDocument}
+            onRename={(id, name) => void renameDocument(id, name)}
+            onExport={(id) => {
+              const doc = documents.find((d) => d.id === id)
+              if (doc)
+                openPageDialog(
+                  'export',
+                  doc,
+                  doc.pages.map((p) => p.id),
+                )
+            }}
+            onDuplicate={(doc) => void copyDocuments([doc.id], `${doc.name} copy`)}
+            onCombine={(docs) =>
+              void copyDocuments(
+                docs.map((d) => d.id),
+                `${docs[0].name} (combined)`,
+              )
+            }
+            onDelete={(ids) => void handleDeleteDocuments(ids)}
+          />
         </>
       )}
 
       {step === 'capture' && (
         <CameraCapture
+          settings={settings}
+          onSettingsChange={updateSettings}
+          isRetake={editingPageId !== null}
+          pageCount={pages.length + processingCount}
+          lastThumbnailUrl={pages.at(-1)?.thumbnailUrl ?? null}
           onCapture={setPendingCapture}
-          onCancel={() => (currentDocument && !isDraft ? showPages() : goHome())}
+          onScan={(captures) => void addCaptures(captures)}
+          onImport={(files, mode) => void importFiles(files, mode)}
+          onDone={showPages}
+          onCancel={() => {
+            if (editingPageId) cancelEdit()
+            else if (isDraft && processingCount === 0) goHome()
+            else showPages()
+          }}
         />
       )}
 
@@ -160,7 +225,7 @@ export default function App({ offlineReady }: AppProps) {
           capture={pendingCapture}
           onCornersChange={updateCorners}
           onConfirm={() => void confirmCrop()}
-          onCancel={retake}
+          onCancel={editingPageId ? cancelEdit : retake}
           isProcessing={isProcessing}
         />
       )}
@@ -173,10 +238,40 @@ export default function App({ offlineReady }: AppProps) {
           onApply={() => void applyEnhancement()}
           onSave={() => void savePage()}
           onRetake={retake}
+          onCancel={cancelEdit}
           onBackToCrop={backToCrop}
           isEditing={editingPageId !== null}
           isProcessing={isProcessing}
           isPreviewing={isPreviewing}
+        />
+      )}
+
+      {step === 'markup' && markup && (
+        <MarkupEditor
+          session={markup}
+          isProcessing={isProcessing}
+          onSave={(strokes) => void saveMarkup(strokes)}
+          onCancel={cancelEdit}
+        />
+      )}
+
+      {step === 'review' && currentDocument && reviewPageId && (
+        <PageViewer
+          pages={pages}
+          pageId={reviewPageId}
+          isBusy={isProcessing || bulk !== null}
+          onBack={showPages}
+          onOpenPage={reviewPage}
+          onCrop={(id) => void editPage(id)}
+          onFilter={(id) => void editPage(id, 'enhance')}
+          onRotate={(id) => void rotatePages([id])}
+          onMarkup={(id) => void openMarkup(id)}
+          onShowText={(id) => openPageDialog('text', currentDocument, [id])}
+          onSaveContact={(id) =>
+            setDialog({ kind: 'contact', documentId: currentDocument.id, pageIds: [id] })
+          }
+          onRetake={retakePage}
+          onDelete={handleDeletePage}
         />
       )}
 
@@ -187,27 +282,97 @@ export default function App({ offlineReady }: AppProps) {
             onBack={goHome}
             onRename={(name) => void renameDocument(currentDocument.id, name)}
             maxTitleLength={MAX_NAME_LENGTH}
+            rightAction={
+              pages.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => setSelection(selection ? null : new Set())}
+                >
+                  {selection ? 'Done' : 'Select'}
+                </button>
+              )
+            }
           />
           <PageList
-            pages={currentDocument.pages}
+            pages={pages}
+            processingCount={processingCount}
+            isImporting={isImporting}
+            isBusy={bulk !== null}
+            selection={selection}
+            onSelectionChange={setSelection}
             onAddPage={startCapture}
-            onEditPage={(pageId) => void editPage(pageId)}
-            onDeletePage={(pageId) => void deletePage(pageId)}
+            onOpenPage={reviewPage}
+            onDeletePages={(ids) => void deletePages(ids)}
             onMovePage={(from, to) => void reorderPages(from, to)}
-            onExport={() => setShowExport(true)}
+            onRotatePages={(ids) => void rotatePages(ids)}
+            onFilterPages={(ids, mode) => void filterPages(ids, mode)}
+            onShowText={(ids) => openPageDialog('text', currentDocument, ids)}
+            onExport={(ids) => openPageDialog('export', currentDocument, ids)}
           />
         </>
       )}
 
-      {showExport && currentDocument && currentDocument.pages.length > 0 && (
+      {dialog?.kind === 'settings' && (
+        <SettingsDialog settings={settings} onChange={updateSettings} onClose={closeDialog} />
+      )}
+      {dialog?.kind === 'export' && dialogDocument && dialogPages.length > 0 && (
         <ExportDialog
-          pages={currentDocument.pages}
-          documentName={currentDocument.name}
-          onClose={() => setShowExport(false)}
+          pages={dialogPages}
+          documentName={dialogDocument.name}
+          settings={settings}
+          onSettingsChange={updateSettings}
+          onRecognize={recognizePages}
+          onClose={closeDialog}
         />
       )}
+      {dialog?.kind === 'text' && dialogDocument && dialogPages.length > 0 && (
+        <TextDialog
+          pages={dialogPages}
+          documentName={dialogDocument.name}
+          language={settings.ocrLanguage}
+          onLanguageChange={(ocrLanguage) => updateSettings({ ocrLanguage })}
+          onRecognize={recognizePages}
+          onClose={closeDialog}
+        />
+      )}
+      {dialog?.kind === 'contact' && dialogPages[0] && (
+        <ContactDialog page={dialogPages[0]} onRecognize={recognizePages} onClose={closeDialog} />
+      )}
 
-      {error && (
+      {bulk && step === 'pages' && (
+        <div className="toast toast-info" role="status">
+          <span className="spinner spinner-small" />
+          <span className="toast-grow">
+            {bulk.label} {bulk.current} of {bulk.total}…
+          </span>
+        </div>
+      )}
+
+      {captureFailure && (
+        <div className="toast" role="alert">
+          <span>
+            {captureFailure.count === 1
+              ? 'A page wasn’t saved.'
+              : `${captureFailure.count} pages weren’t saved.`}{' '}
+            {captureFailure.message}
+          </span>
+          <div className="toast-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void retryFailedCaptures()}
+            >
+              Retry
+            </button>
+            <button type="button" className="btn btn-ghost" onClick={discardFailedCaptures}>
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
+
+      {error && !captureFailure && (
         <div
           className={`toast${error.tone === 'info' ? ' toast-info' : ''}`}
           role={error.tone === 'info' ? 'status' : 'alert'}

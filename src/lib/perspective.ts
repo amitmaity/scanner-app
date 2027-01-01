@@ -1,5 +1,6 @@
 import type { Point } from '../types'
 import { warpQuad } from './cv/client'
+import { quarterTurns } from './geometry'
 import { blobToImage, canvasToRaw, createCanvas, get2d, rawToCanvas, scaleToFit } from './image'
 
 /**
@@ -21,11 +22,14 @@ export async function perspectiveCorrect(
  * this neither blurs nor adds a border. Returns `canvas` itself for 0°.
  */
 export function rotateCanvas(canvas: HTMLCanvasElement, degrees: number): HTMLCanvasElement {
-  const turns = ((Math.round(degrees / 90) % 4) + 4) % 4
+  const turns = quarterTurns(degrees)
   if (turns === 0) return canvas
 
   const swap = turns % 2 === 1
-  const output = createCanvas(swap ? canvas.height : canvas.width, swap ? canvas.width : canvas.height)
+  const output = createCanvas(
+    swap ? canvas.height : canvas.width,
+    swap ? canvas.width : canvas.height,
+  )
   const ctx = get2d(output)
   ctx.translate(output.width / 2, output.height / 2)
   ctx.rotate((-turns * Math.PI) / 2)

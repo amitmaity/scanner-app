@@ -3,8 +3,13 @@ import {
   clampPoint,
   computeOutputSize,
   defaultCorners,
+  fullFrame,
   isConvexQuad,
+  isPageShaped,
   orderPoints,
+  remapBetweenCrops,
+  rotateUnitPoint,
+  splitSpread,
 } from './geometry'
 
 const square = [
@@ -79,5 +84,86 @@ describe('defaultCorners', () => {
 describe('clampPoint', () => {
   it('keeps points inside the image', () => {
     expect(clampPoint({ x: -3, y: 120 }, 100, 100)).toEqual({ x: 0, y: 100 })
+  })
+})
+
+describe('isPageShaped', () => {
+  it('accepts a page seen in perspective and rejects slivers', () => {
+    expect(isPageShaped(square)).toBe(true)
+    const tilted = [
+      { x: 20, y: 0 },
+      { x: 80, y: 0 },
+      { x: 100, y: 100 },
+      { x: 0, y: 100 },
+    ]
+    expect(isPageShaped(tilted)).toBe(true)
+    const sliver = [
+      { x: 0, y: 0 },
+      { x: 90, y: 30 },
+      { x: 100, y: 40 },
+      { x: 10, y: 10 },
+    ]
+    expect(isPageShaped(sliver)).toBe(false)
+  })
+})
+
+describe('splitSpread', () => {
+  it('cuts a book down the middle, left page first', () => {
+    const [left, right] = splitSpread(fullFrame(200, 100))
+    expect(left).toEqual([
+      { x: 0, y: 0 },
+      { x: 100, y: 0 },
+      { x: 100, y: 100 },
+      { x: 0, y: 100 },
+    ])
+    expect(right[0]).toEqual({ x: 100, y: 0 })
+    expect(right[2]).toEqual({ x: 200, y: 100 })
+  })
+})
+
+describe('remapBetweenCrops', () => {
+  it('keeps a mark on the same spot when the crop is tightened', () => {
+    const inner = [
+      { x: 50, y: 20 },
+      { x: 150, y: 20 },
+      { x: 150, y: 80 },
+      { x: 50, y: 80 },
+    ]
+    const map = remapBetweenCrops(fullFrame(200, 100), inner)
+    // (0.5, 0.5) is photo pixel (100, 50), the centre of the inner crop too.
+    expect(map({ x: 0.5, y: 0.5 }).x).toBeCloseTo(0.5)
+    // Photo pixel (50, 20) becomes the new top-left corner.
+    const corner = map({ x: 0.25, y: 0.2 })
+    expect(corner.x).toBeCloseTo(0)
+    expect(corner.y).toBeCloseTo(0)
+  })
+
+  it('undoes itself for perspective crops', () => {
+    const skewed = [
+      { x: 30, y: 10 },
+      { x: 170, y: 25 },
+      { x: 190, y: 95 },
+      { x: 5, y: 80 },
+    ]
+    const there = remapBetweenCrops(fullFrame(200, 100), skewed)
+    const back = remapBetweenCrops(skewed, fullFrame(200, 100))
+    const p = back(there({ x: 0.3, y: 0.7 }))
+    expect(p.x).toBeCloseTo(0.3)
+    expect(p.y).toBeCloseTo(0.7)
+  })
+})
+
+describe('rotateUnitPoint', () => {
+  it('turns counter-clockwise, as saved rotations do', () => {
+    // The top-right corner moves to the top-left.
+    expect(rotateUnitPoint({ x: 1, y: 0 }, 90)).toEqual({ x: 0, y: 0 })
+  })
+
+  it('is undone by the opposite turn at every angle', () => {
+    for (const degrees of [0, 90, 180, 270]) {
+      const p = rotateUnitPoint(rotateUnitPoint({ x: 0.2, y: 0.9 }, degrees), -degrees)
+      expect(p.x).toBeCloseTo(0.2)
+      expect(p.y).toBeCloseTo(0.9)
+    }
   })
 })

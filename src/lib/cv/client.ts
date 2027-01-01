@@ -146,6 +146,12 @@ export async function filterImage(image: RawImage, options: FilterOptions): Prom
   return send<RawImage>({ type: 'filter', image, options }, [image.data.buffer])
 }
 
+/** Fills the pixels of `image` where `mask` is white from what surrounds them. */
+export async function inpaintImage(image: RawImage, mask: RawImage): Promise<RawImage> {
+  await loadOpenCV()
+  return send<RawImage>({ type: 'inpaint', image, mask }, [image.data.buffer, mask.data.buffer])
+}
+
 /** Test-only: swap the worker for a fake and reset all loader state. Leaves
  * earlier requests unsettled rather than rejecting them into the next test. */
 export function resetCvClientForTests(factory: WorkerFactory | null = null): void {

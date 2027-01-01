@@ -26,6 +26,8 @@ export type CvRequest =
   | { type: 'warp'; image: RawImage; corners: Point[] }
   /** Apply a filter mode, then brightness and contrast. Result: RawImage. */
   | { type: 'filter'; image: RawImage; options: FilterOptions }
+  /** Fill the area where `mask` is white from its surroundings. Result: RawImage. */
+  | { type: 'inpaint'; image: RawImage; mask: RawImage }
 
 export type CvOpRequest = Exclude<CvRequest, { type: 'init' }>
 

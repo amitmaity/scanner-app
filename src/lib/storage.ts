@@ -10,6 +10,10 @@ interface StoredPage {
   corners: Page['corners']
   filter: Page['filter']
   createdAt: number
+  /** Absent on pages saved before these features existed. */
+  strokes?: Page['strokes']
+  mode?: Page['mode']
+  text?: Page['text']
 }
 
 interface StoredDocument extends Omit<ScanDocument, 'pages'> {
@@ -96,6 +100,9 @@ function toStoredDocument(doc: ScanDocument): StoredDocument {
       corners: p.corners,
       filter: p.filter,
       createdAt: p.createdAt,
+      strokes: p.strokes,
+      mode: p.mode,
+      text: p.text,
     })),
   }
 }
@@ -196,6 +203,9 @@ export async function loadDocuments(): Promise<LoadDocumentsResult> {
           corners: page.corners,
           filter: page.filter,
           createdAt: page.createdAt,
+          strokes: page.strokes ?? [],
+          mode: page.mode ?? 'document',
+          text: page.text ?? null,
           originalBlob: original,
           processedBlob: processed ?? null,
           thumbnailBlob: thumb ?? null,

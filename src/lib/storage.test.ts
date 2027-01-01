@@ -3,6 +3,7 @@
 import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { makePage as basePage, makeText } from '../test/fixtures'
 import { DEFAULT_FILTER, type Page, type ScanDocument } from '../types'
 import {
   deleteDocument,
@@ -20,8 +21,7 @@ function blob(text: string): Blob {
 }
 
 function makePage(id: string, overrides: Partial<Page> = {}): Page {
-  return {
-    id,
+  return basePage(id, {
     originalBlob: blob(`${id}-original`),
     corners: [{ x: 1, y: 2 }],
     filter: { ...DEFAULT_FILTER, mode: 'grayscale' },
@@ -30,7 +30,7 @@ function makePage(id: string, overrides: Partial<Page> = {}): Page {
     thumbnailUrl: `blob:${id}`,
     createdAt: 5,
     ...overrides,
-  }
+  })
 }
 
 function makeDoc(pages: Page[], id = 'd1', updatedAt = 1): ScanDocument {
@@ -50,6 +50,30 @@ describe('storage', () => {
   afterEach(async () => {
     await resetStorageForTests()
     vi.unstubAllGlobals()
+  })
+
+  it('keeps markup, scan mode and recognised text', async () => {
+    const strokes = [
+      { tool: 'erase' as const, color: '', size: 0.02, points: [{ x: 0.1, y: 0.2 }] },
+    ]
+    const recognised = makeText('Hello there')
+    await saveDocument(
+      makeDoc([makePage('p1', { strokes, mode: 'businesscard', text: recognised })]),
+    )
+
+    const [page] = (await loadDocuments()).documents[0].pages
+
+    expect(page).toMatchObject({ strokes, mode: 'businesscard', text: recognised })
+  })
+
+  it('opens scans saved before markup and text existed', async () => {
+    const { strokes, mode, text: none, ...legacy } = makePage('p1')
+    void [strokes, mode, none]
+    await saveDocument(makeDoc([legacy as Page]))
+
+    const [page] = (await loadDocuments()).documents[0].pages
+
+    expect(page).toMatchObject({ strokes: [], mode: 'document', text: null })
   })
 
   it('round-trips documents with their images', async () => {
@@ -144,7 +168,9 @@ describe('storage', () => {
 
   it('asks for persistent storage once per session', async () => {
     const persist = vi.fn().mockResolvedValue(true)
-    vi.stubGlobal('navigator', { storage: { persist, persisted: vi.fn().mockResolvedValue(false) } })
+    vi.stubGlobal('navigator', {
+      storage: { persist, persisted: vi.fn().mockResolvedValue(false) },
+    })
 
     await requestPersistentStorage()
     await requestPersistentStorage()

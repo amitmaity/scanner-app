@@ -1,15 +1,15 @@
 import { create } from 'zustand'
-import {
-  ERROR_MESSAGES,
-  normalizeError,
-  persistFailureError,
-  type AppError,
-} from '../lib/errors'
+import { ERROR_MESSAGES, normalizeError, persistFailureError, type AppError } from '../lib/errors'
 import { createThumbnail, PREVIEW_MAX_SIDE, renderPage } from '../lib/filters'
+import { capturesFromImport } from '../lib/captures'
 import { defaultCorners } from '../lib/geometry'
 import { loadOpenCV } from '../lib/cv/client'
 import { blobToImage, canvasToBlob, sourceSize } from '../lib/image'
+import { isPdf, readImportFile } from '../lib/importFiles'
+import { createLock } from '../lib/lock'
+import { recognizeText } from '../lib/ocr'
 import { perspectiveCorrect } from '../lib/perspective'
+import { loadSettings, saveSettings, type OcrLanguage, type Settings } from '../lib/settings'
 import {
   deleteDocument,
   deletePageBlobs,
@@ -19,15 +19,21 @@ import {
   saveDocumentMetadata,
   saveThumbnail,
 } from '../lib/storage'
+import { remapStrokes } from '../lib/strokes'
 import {
   createId,
   DEFAULT_FILTER,
+  defaultFilterFor,
   type AppStep,
+  type CaptureInput,
+  type FilterMode,
   type FilterSettings,
   type Page,
   type PendingCapture,
   type Point,
   type ScanDocument,
+  type ScanMode,
+  type Stroke,
 } from '../types'
 
 export type OpenCvStatus = 'idle' | 'loading' | 'ready' | 'error'
@@ -35,13 +41,29 @@ export type OpenCvStatus = 'idle' | 'loading' | 'ready' | 'error'
 const TOAST_DISMISS_MS = 6000
 const PREVIEW_JPEG_QUALITY = 0.85
 export const MAX_NAME_LENGTH = 100
-export const PAGE_DELETED_MESSAGE = 'Page deleted.'
+
+interface RemovedPage {
+  page: Page
+  index: number
+}
+
+export function pagesDeletedMessage(count: number): string {
+  return count === 1 ? 'Page deleted.' : `${count} pages deleted.`
+}
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 
 /** Bumped for every preview run so a slower, older run can't overwrite the
  * result of a newer one or clear `isPreviewing` while the newer one is busy. */
 let enhanceRequestId = 0
+
+/** Every change to a saved scan runs under this lock and starts from the latest
+ * copy. Pages are saved in the background while the user keeps scanning, so
+ * two overlapping changes could otherwise each write a copy missing the other's. */
+const exclusive = createLock()
+
+/** Scans deleted this session: photos still being processed for one are dropped. */
+const removedDocumentIds = new Set<string>()
 
 function clearToastTimer() {
   if (toastTimer) {
@@ -60,14 +82,56 @@ function replaceDocument(documents: ScanDocument[], doc: ScanDocument): ScanDocu
   return documents.map((d) => (d.id === doc.id ? doc : d))
 }
 
+export interface MarkupSession {
+  pageId: string
+  /** The page with its filter, before cleanup, markup and rotation. */
+  base: HTMLCanvasElement
+  strokes: Stroke[]
+  rotation: number
+}
+
+export interface BulkProgress {
+  label: string
+  current: number
+  total: number
+}
+
+export interface CaptureFailure {
+  count: number
+  message: string
+}
+
+export interface RecognizeOptions {
+  language?: OcrLanguage
+  /** Read pages again even if they already have text. */
+  force?: boolean
+  onProgress?: (current: number, total: number) => void
+  /** Stops before the next page, rejecting with an `AbortError`. */
+  signal?: AbortSignal
+}
+
 interface ScannerState {
   step: AppStep
+  settings: Settings
   documents: ScanDocument[]
   /** A new scan with no pages yet. Kept out of `documents` (and so off the home
    * list) until its first page is saved. */
   draftDocument: ScanDocument | null
   currentDocumentId: string | null
   pendingCapture: PendingCapture | null
+  /** The page open on the review screen. */
+  reviewPageId: string | null
+  /** The page open in the cleanup and markup editor. */
+  markup: MarkupSession | null
+  /** Photos taken or imported that are still being turned into pages. */
+  processingCount: number
+  /** Files are being read into pages. */
+  isImporting: boolean
+  /** Photos that couldn't be saved. Kept apart from `error`, which other
+   * messages replace, because losing sight of these means losing pages. */
+  captureFailure: CaptureFailure | null
+  /** A change being applied to several saved pages. */
+  bulk: BulkProgress | null
   /** The page being re-edited: saving replaces it instead of adding a page. */
   editingPageId: string | null
   /** Perspective-corrected pixels of the pending capture, before any filter.
@@ -93,7 +157,27 @@ interface ScannerState {
   showPages: () => void
   retake: () => void
   backToCrop: () => void
-  editPage: (pageId: string) => Promise<void>
+  updateSettings: (settings: Partial<Settings>) => void
+  /** Shows one page full size with its editing tools. */
+  reviewPage: (pageId: string) => void
+  /** Opens a saved page's crop or filter. */
+  editPage: (pageId: string, screen?: 'crop' | 'enhance') => Promise<void>
+  /** Leaves an edit or retake without changing the page. */
+  cancelEdit: () => void
+  /** Opens the camera to replace a page's photo. */
+  retakePage: (pageId: string) => void
+  /** Turns photos into pages of the current scan, in the background and in order. */
+  addCaptures: (captures: CaptureInput[]) => Promise<void>
+  retryFailedCaptures: () => Promise<void>
+  discardFailedCaptures: () => void
+  /** Adds photos and PDF pages to the current scan, or to a new one. */
+  importFiles: (files: File[], mode?: ScanMode) => Promise<void>
+  openMarkup: (pageId: string) => Promise<void>
+  saveMarkup: (strokes: Stroke[]) => Promise<void>
+  rotatePages: (pageIds: string[]) => Promise<void>
+  filterPages: (pageIds: string[], mode: FilterMode) => Promise<void>
+  /** Reads the text on pages of the current scan, skipping any already read. */
+  recognizePages: (pageIds: string[], options?: RecognizeOptions) => Promise<Page[]>
   setPendingCapture: (capture: PendingCapture) => void
   updateCorners: (corners: Point[]) => void
   confirmCrop: () => Promise<void>
@@ -101,10 +185,12 @@ interface ScannerState {
   applyEnhancement: () => Promise<void>
   /** Adds the pending capture as a page, or replaces the page being edited. */
   savePage: () => Promise<void>
-  deletePage: (pageId: string) => Promise<void>
-  restorePage: (documentId: string, page: Page, index: number) => Promise<void>
+  deletePages: (pageIds: string[]) => Promise<void>
+  restorePages: (documentId: string, pages: RemovedPage[]) => Promise<void>
   reorderPages: (fromIndex: number, toIndex: number) => Promise<void>
   renameDocument: (id: string, name: string) => Promise<void>
+  /** Copies one or more scans' pages, in order, into a new scan. */
+  copyDocuments: (ids: string[], name: string) => Promise<void>
   clearPending: () => void
   setError: (error: AppError | null) => void
 }
@@ -131,12 +217,248 @@ function createEmptyDocument(): ScanDocument {
   }
 }
 
+function findDocument(id: string): ScanDocument | undefined {
+  return useScannerStore.getState().documents.find((d) => d.id === id)
+}
+
+function findPage(pageId: string): { doc: ScanDocument; page: Page } | null {
+  for (const doc of useScannerStore.getState().documents) {
+    const page = doc.pages.find((p) => p.id === pageId)
+    if (page) return { doc, page }
+  }
+  return null
+}
+
+/** Puts a saved scan into the list, replacing the draft it came from. */
+function commitDocument(updated: ScanDocument) {
+  useScannerStore.setState((s) => ({
+    documents: s.documents.some((d) => d.id === updated.id)
+      ? replaceDocument(s.documents, updated)
+      : [updated, ...s.documents],
+    draftDocument: s.draftDocument?.id === updated.id ? null : s.draftDocument,
+  }))
+}
+
+function withPage(doc: ScanDocument, page: Page): ScanDocument {
+  return {
+    ...doc,
+    pages: doc.pages.map((p) => (p.id === page.id ? page : p)),
+    updatedAt: Date.now(),
+  }
+}
+
+/** Renders a cropped page once at full size and encodes it once. */
+async function renderFinal(
+  cropped: HTMLCanvasElement,
+  filter: FilterSettings,
+  strokes: Stroke[],
+): Promise<Pick<Page, 'processedBlob' | 'thumbnailBlob' | 'thumbnailUrl'>> {
+  const full = await renderPage(cropped, filter, { strokes })
+  const processedBlob = await canvasToBlob(full)
+  const thumbnailBlob = await createThumbnail(full)
+  return { processedBlob, thumbnailBlob, thumbnailUrl: URL.createObjectURL(thumbnailBlob) }
+}
+
+async function pageCorners(page: Page): Promise<Point[]> {
+  if (page.corners.length === 4) return page.corners
+  const { width, height } = sourceSize(await blobToImage(page.originalBlob))
+  return defaultCorners(width, height)
+}
+
+/**
+ * Re-renders a saved page from its original photo with some settings changed.
+ * Does nothing if the page is deleted in the meantime.
+ */
+async function rebuildPage(
+  pageId: string,
+  change: (page: Page) => Partial<Pick<Page, 'filter' | 'strokes'>>,
+): Promise<void> {
+  const found = findPage(pageId)
+  if (!found) return
+  const edited: Page = { ...found.page, ...change(found.page) }
+  const cropped = await perspectiveCorrect(edited.originalBlob, await pageCorners(edited))
+  const images = await renderFinal(cropped, edited.filter, edited.strokes)
+
+  await exclusive(async () => {
+    const doc = findDocument(found.doc.id)
+    const latest = doc?.pages.find((p) => p.id === pageId)
+    if (!doc || !latest) {
+      if (images.thumbnailUrl) URL.revokeObjectURL(images.thumbnailUrl)
+      return
+    }
+    const updated = withPage(doc, { ...edited, ...images, text: null })
+    try {
+      await saveDocument(updated, { replacePageIds: [pageId] })
+    } catch (err) {
+      if (images.thumbnailUrl) URL.revokeObjectURL(images.thumbnailUrl)
+      throw err
+    }
+    commitDocument(updated)
+    if (latest.thumbnailUrl) URL.revokeObjectURL(latest.thumbnailUrl)
+  })
+  queueForReading([pageId])
+}
+
+/** Strokes of the page being edited, moved to match the crop being tried out. A
+ * retaken photo starts clean. */
+function workingStrokes({
+  editingPageId,
+  pendingCapture,
+}: Pick<ScannerState, 'editingPageId' | 'pendingCapture'>): Stroke[] {
+  const page = editingPageId ? findPage(editingPageId)?.page : undefined
+  if (!page || !pendingCapture || pendingCapture.blob !== page.originalBlob) return []
+  return remapStrokes(page.strokes, page.corners, pendingCapture.corners)
+}
+
+interface CaptureJob {
+  /** The scan as it was when the photo was taken; still a draft for the first page. */
+  doc: ScanDocument
+  capture: CaptureInput
+}
+
+let captureQueue: Promise<void> = Promise.resolve()
+/** Photos that couldn't be saved, kept so they can be tried again. */
+let failedJobs: CaptureJob[] = []
+
+async function saveCapture({ doc, capture }: CaptureJob): Promise<void> {
+  const cropped = await perspectiveCorrect(capture.blob, capture.corners)
+  const images = await renderFinal(cropped, capture.filter, [])
+  const page: Page = {
+    id: createId(),
+    originalBlob: capture.blob,
+    corners: capture.corners,
+    filter: capture.filter,
+    strokes: [],
+    mode: capture.mode,
+    text: null,
+    createdAt: Date.now(),
+    ...images,
+  }
+  await exclusive(async () => {
+    try {
+      if (removedDocumentIds.has(doc.id)) throw new DocumentRemoved()
+      const { draftDocument } = useScannerStore.getState()
+      const latest = findDocument(doc.id) ?? (draftDocument?.id === doc.id ? draftDocument : doc)
+      const updated = { ...latest, pages: [...latest.pages, page], updatedAt: Date.now() }
+      await saveDocument(updated)
+      commitDocument(updated)
+    } catch (err) {
+      if (page.thumbnailUrl) URL.revokeObjectURL(page.thumbnailUrl)
+      if (!(err instanceof DocumentRemoved)) throw err
+    }
+  })
+  queueForReading([page.id])
+}
+
+class DocumentRemoved extends Error {}
+
+function enqueueCaptures(jobs: CaptureJob[]): Promise<void> {
+  useScannerStore.setState((s) => ({ processingCount: s.processingCount + jobs.length }))
+  captureQueue = captureQueue.then(async () => {
+    for (const job of jobs) {
+      try {
+        await saveCapture(job)
+      } catch (err) {
+        failedJobs.push(job)
+        reportFailedCaptures(err)
+      } finally {
+        useScannerStore.setState((s) => ({ processingCount: s.processingCount - 1 }))
+      }
+    }
+    void requestPersistentStorage()
+  })
+  return captureQueue
+}
+
+function reportFailedCaptures(err: unknown) {
+  const { message } = normalizeError(err, 'PERSIST_FAILED')
+  useScannerStore.setState({ captureFailure: { count: failedJobs.length, message } })
+}
+
+/** Pages waiting to have their text read in the background, newest last. */
+const unreadPageIds = new Set<string>()
+/** On launch, only the latest unread pages are picked up, so a big older
+ * library doesn't keep the device busy. */
+const MAX_LAUNCH_BACKLOG = 20
+/** Reading is heavy work; these screens need the processor for themselves. */
+const FOREGROUND_STEPS: ReadonlySet<AppStep> = new Set(['capture', 'crop', 'enhance', 'markup'])
+let isReading = false
+
+function queueForReading(pageIds: string[]) {
+  for (const id of pageIds) unreadPageIds.add(id)
+  void readInBackground()
+}
+
+interface Reading {
+  image: Blob
+  language: OcrLanguage
+  done: Promise<void>
+}
+
+const readings = new Map<string, Reading>()
+
+/** Reads a page's text, joining a read of the same page that's already under way. */
+async function readPage(pageId: string, language: OcrLanguage): Promise<void> {
+  const page = findPage(pageId)?.page
+  if (!page) return
+  const image = page.processedBlob ?? page.originalBlob
+  const current = readings.get(pageId)
+  if (current && current.image === image && current.language === language) return current.done
+
+  const reading: Reading = { image, language, done: storeText(pageId, image, language) }
+  readings.set(pageId, reading)
+  try {
+    await reading.done
+  } finally {
+    if (readings.get(pageId) === reading) readings.delete(pageId)
+  }
+}
+
+/** Stores a page's text unless the page changed while it was being read. */
+async function storeText(pageId: string, image: Blob, language: OcrLanguage): Promise<void> {
+  const text = await recognizeText(image, language)
+  await exclusive(async () => {
+    const latest = findPage(pageId)
+    if (!latest || (latest.page.processedBlob ?? latest.page.originalBlob) !== image) return
+    const updated: ScanDocument = {
+      ...latest.doc,
+      pages: latest.doc.pages.map((p) => (p.id === pageId ? { ...p, text } : p)),
+    }
+    commitDocument(updated)
+    await saveDocumentMetadata(updated)
+  })
+}
+
+async function readInBackground(): Promise<void> {
+  if (isReading) return
+  isReading = true
+  try {
+    for (;;) {
+      const { settings, step, processingCount, isImporting, bulk } = useScannerStore.getState()
+      const isBusy = processingCount > 0 || isImporting || bulk !== null
+      if (!settings.autoOcr || isBusy || FOREGROUND_STEPS.has(step)) return
+      const next = unreadPageIds.values().next().value
+      if (next === undefined) return
+      // Removed first, so a page that can't be read isn't tried forever.
+      unreadPageIds.delete(next)
+      const page = findPage(next)?.page
+      if (page && !page.text) await readPage(next, settings.ocrLanguage)
+    }
+  } catch {
+    // Nobody asked for this, so nobody is told. Opening the page's text or
+    // exporting it tries again and reports what goes wrong.
+  } finally {
+    isReading = false
+  }
+}
+
 const EMPTY_WORKSPACE = {
   pendingCapture: null,
   editingPageId: null,
   cropped: null,
   previewBlob: null,
   isPreviewing: false,
+  markup: null,
 } as const
 
 export const useScannerStore = create<ScannerState>((set, get) => ({
@@ -145,10 +467,22 @@ export const useScannerStore = create<ScannerState>((set, get) => ({
   draftDocument: null,
   currentDocumentId: null,
   ...EMPTY_WORKSPACE,
+  settings: loadSettings(),
+  reviewPageId: null,
+  processingCount: 0,
+  isImporting: false,
+  captureFailure: null,
+  bulk: null,
   workingFilter: { ...DEFAULT_FILTER },
   isProcessing: false,
   error: null,
   opencvStatus: 'idle',
+
+  updateSettings: (changes) => {
+    const settings = { ...get().settings, ...changes }
+    set({ settings })
+    saveSettings(settings)
+  },
 
   setError: (error) => {
     clearToastTimer()
@@ -182,6 +516,14 @@ export const useScannerStore = create<ScannerState>((set, get) => ({
         })
       }
       void backfillThumbnails()
+      queueForReading(
+        get()
+          .documents.flatMap((d) => d.pages)
+          .filter((p) => !p.text)
+          .sort((a, b) => b.createdAt - a.createdAt)
+          .slice(0, MAX_LAUNCH_BACKLOG)
+          .map((p) => p.id),
+      )
     } catch (err) {
       get().setError({
         ...persistFailureError(err, () => {
@@ -242,7 +584,13 @@ export const useScannerStore = create<ScannerState>((set, get) => ({
 
   goHome: () => {
     get().clearPending()
-    set({ step: 'home', currentDocumentId: null, draftDocument: null, editingPageId: null })
+    set({
+      step: 'home',
+      currentDocumentId: null,
+      draftDocument: null,
+      editingPageId: null,
+      reviewPageId: null,
+    })
   },
 
   startCapture: () => {
@@ -252,7 +600,23 @@ export const useScannerStore = create<ScannerState>((set, get) => ({
 
   showPages: () => {
     get().clearPending()
-    set({ step: 'pages', editingPageId: null })
+    set({ step: 'pages', editingPageId: null, reviewPageId: null })
+  },
+
+  reviewPage: (pageId) => {
+    get().clearPending()
+    set({ step: 'review', editingPageId: null, reviewPageId: pageId })
+  },
+
+  cancelEdit: () => {
+    const pageId = get().editingPageId ?? get().markup?.pageId
+    if (pageId) get().reviewPage(pageId)
+    else get().showPages()
+  },
+
+  retakePage: (pageId) => {
+    get().clearPending()
+    set({ step: 'capture', editingPageId: pageId })
   },
 
   // Keeps `editingPageId`: retaking while editing replaces that page's photo.
@@ -266,9 +630,10 @@ export const useScannerStore = create<ScannerState>((set, get) => ({
     set({ step: 'crop', cropped: null, previewBlob: null, isPreviewing: false })
   },
 
-  editPage: async (pageId) => {
+  editPage: async (pageId, screen = 'crop') => {
     const page = selectCurrentDocument(get())?.pages.find((p) => p.id === pageId)
-    if (!page) return
+    if (!page || get().isProcessing) return
+    set({ isProcessing: true })
     try {
       const { width, height } = sourceSize(await blobToImage(page.originalBlob))
       clearToastTimer()
@@ -281,19 +646,146 @@ export const useScannerStore = create<ScannerState>((set, get) => ({
           width,
           height,
           corners: page.corners.length === 4 ? page.corners : defaultCorners(width, height),
+          mode: page.mode,
         },
         workingFilter: { ...DEFAULT_FILTER, ...page.filter },
-        step: 'crop',
         error: null,
+        isProcessing: false,
+        ...(screen === 'crop' ? { step: 'crop' as const } : {}),
       })
+      if (screen === 'enhance') await get().confirmCrop()
     } catch {
+      set({ isProcessing: false })
       get().setError({
         message: ERROR_MESSAGES.EDIT_FAILED,
         retry: () => {
-          void get().editPage(pageId)
+          void get().editPage(pageId, screen)
         },
       })
     }
+  },
+
+  addCaptures: async (captures) => {
+    const doc = selectCurrentDocument(get())
+    if (!doc || captures.length === 0) return
+    await enqueueCaptures(captures.map((capture) => ({ doc, capture })))
+  },
+
+  retryFailedCaptures: async () => {
+    const jobs = failedJobs
+    failedJobs = []
+    set({ captureFailure: null })
+    await enqueueCaptures(jobs)
+  },
+
+  discardFailedCaptures: () => {
+    failedJobs = []
+    set({ captureFailure: null })
+  },
+
+  importFiles: async (files, mode = 'document') => {
+    if (files.length === 0 || get().isImporting) return
+    let doc = selectCurrentDocument(get())
+    if (!doc) {
+      doc = createEmptyDocument()
+      const [first] = files
+      if (isPdf(first)) {
+        doc.name = first.name.replace(/\.pdf$/i, '').slice(0, MAX_NAME_LENGTH) || doc.name
+      }
+      set({ draftDocument: doc, currentDocumentId: doc.id })
+    }
+    get().showPages()
+    set({ isImporting: true })
+    get().setError(null)
+
+    const target = doc
+    const problems: string[] = []
+    for (const file of files) {
+      try {
+        for await (const image of readImportFile(file)) {
+          const captures = await capturesFromImport(image, mode)
+          // Waiting for each page keeps a long PDF from piling up in memory.
+          await enqueueCaptures(captures.map((capture) => ({ doc: target, capture })))
+        }
+      } catch (err) {
+        const { code, message } = normalizeError(err, 'IMPORT_FAILED')
+        problems.push(
+          code === 'IMPORT_FAILED' && message === ERROR_MESSAGES.IMPORT_FAILED
+            ? `Could not import “${file.name}”.`
+            : message,
+        )
+      }
+    }
+    set({ isImporting: false })
+    if (problems.length > 0) {
+      get().setError({ message: [...new Set(problems)].join(' '), critical: true })
+    }
+  },
+
+  openMarkup: async (pageId) => {
+    const page = findPage(pageId)?.page
+    if (!page || get().isProcessing) return
+    set({ isProcessing: true })
+    try {
+      const cropped = await perspectiveCorrect(page.originalBlob, await pageCorners(page))
+      const base = await renderPage(
+        cropped,
+        { ...page.filter, rotation: 0 },
+        { maxSide: PREVIEW_MAX_SIDE },
+      )
+      set({
+        markup: { pageId, base, strokes: page.strokes, rotation: page.filter.rotation },
+        step: 'markup',
+        isProcessing: false,
+      })
+    } catch {
+      set({ isProcessing: false })
+      get().setError({
+        message: ERROR_MESSAGES.EDIT_FAILED,
+        retry: () => {
+          void get().openMarkup(pageId)
+        },
+      })
+    }
+  },
+
+  saveMarkup: async (strokes) => {
+    const { markup, isProcessing } = get()
+    if (!markup || isProcessing) return
+    set({ isProcessing: true })
+    get().setError(null)
+    try {
+      await rebuildPage(markup.pageId, () => ({ strokes }))
+      set({ isProcessing: false })
+      get().reviewPage(markup.pageId)
+    } catch (err) {
+      set({ isProcessing: false })
+      get().setError(
+        persistFailureError(err, () => {
+          void get().saveMarkup(strokes)
+        }),
+      )
+    }
+  },
+
+  rotatePages: (pageIds) =>
+    rebuildPages(pageIds, 'Rotating', ({ filter }) => ({
+      filter: { ...filter, rotation: (filter.rotation + 90) % 360 },
+    })),
+
+  filterPages: (pageIds, mode) =>
+    rebuildPages(pageIds, 'Applying filter', ({ filter }) => ({ filter: { ...filter, mode } })),
+
+  recognizePages: async (pageIds, { language, force = false, onProgress, signal } = {}) => {
+    const chosen = language ?? get().settings.ocrLanguage
+    for (const [i, id] of pageIds.entries()) {
+      signal?.throwIfAborted()
+      onProgress?.(i + 1, pageIds.length)
+      const page = findPage(id)?.page
+      if (page && (force || !page.text)) await readPage(id, chosen)
+    }
+    signal?.throwIfAborted()
+    return pageIds.flatMap((id) => findPage(id)?.page ?? [])
   },
 
   setPendingCapture: (capture) => {
@@ -302,6 +794,7 @@ export const useScannerStore = create<ScannerState>((set, get) => ({
     if (previousUrl && previousUrl !== capture.imageUrl) URL.revokeObjectURL(previousUrl)
     set({
       pendingCapture: capture,
+      workingFilter: defaultFilterFor(capture.mode),
       step: 'crop',
       error: null,
     })
@@ -356,7 +849,10 @@ export const useScannerStore = create<ScannerState>((set, get) => ({
     set({ isPreviewing: true })
     get().setError(null)
     try {
-      const canvas = await renderPage(cropped, workingFilter, PREVIEW_MAX_SIDE)
+      const canvas = await renderPage(cropped, workingFilter, {
+        strokes: workingStrokes(get()),
+        maxSide: PREVIEW_MAX_SIDE,
+      })
       const previewBlob = await canvasToBlob(canvas, 'image/jpeg', PREVIEW_JPEG_QUALITY)
       if (isStale()) return
       set({ previewBlob, isPreviewing: false })
@@ -383,56 +879,50 @@ export const useScannerStore = create<ScannerState>((set, get) => ({
       get().setError({ message: 'This scan is no longer available. Start a new scan.' })
       return
     }
-    const previous = editingPageId
-      ? existing.pages.find((p) => p.id === editingPageId)
-      : undefined
+    const previous = editingPageId ? existing.pages.find((p) => p.id === editingPageId) : undefined
 
     set({ isProcessing: true })
     get().setError(null)
     let thumbnailUrl: string | null = null
     try {
-      // The preview was rendered small; the saved page is rendered once at
-      // full size and encoded once.
-      const full = await renderPage(cropped, workingFilter)
-      const processedBlob = await canvasToBlob(full)
-      const thumbnailBlob = await createThumbnail(full)
-      thumbnailUrl = URL.createObjectURL(thumbnailBlob)
+      const strokes = workingStrokes(state)
+      const images = await renderFinal(cropped, workingFilter, strokes)
+      thumbnailUrl = images.thumbnailUrl
 
       const page: Page = {
         id: previous?.id ?? createId(),
         originalBlob: pendingCapture.blob,
         corners: pendingCapture.corners,
         filter: { ...workingFilter },
-        processedBlob,
-        thumbnailBlob,
-        thumbnailUrl,
+        strokes,
+        mode: pendingCapture.mode,
+        text: null,
         createdAt: previous?.createdAt ?? Date.now(),
+        ...images,
       }
-      const updated: ScanDocument = {
-        ...existing,
-        pages: previous
-          ? existing.pages.map((p) => (p.id === previous.id ? page : p))
-          : [...existing.pages, page],
-        updatedAt: Date.now(),
-      }
-      await saveDocument(updated, { replacePageIds: previous ? [previous.id] : [] })
+      await exclusive(async () => {
+        // Read fresh: other pages may have been added while this one rendered.
+        const latest = selectCurrentDocument(get()) ?? existing
+        const updated: ScanDocument = previous
+          ? withPage(latest, page)
+          : { ...latest, pages: [...latest.pages, page], updatedAt: Date.now() }
+        await saveDocument(updated, { replacePageIds: previous ? [previous.id] : [] })
+        commitDocument(updated)
+      })
 
       const captureUrl = pendingCapture.imageUrl
-      // Read the list fresh: hydrate may have merged documents in meanwhile.
-      set((s) => ({
-        documents: s.documents.some((d) => d.id === updated.id)
-          ? replaceDocument(s.documents, updated)
-          : [updated, ...s.documents],
-        draftDocument: s.draftDocument?.id === updated.id ? null : s.draftDocument,
+      set({
         ...EMPTY_WORKSPACE,
-        step: 'pages',
+        step: previous ? 'review' : 'pages',
+        reviewPageId: previous?.id ?? null,
         workingFilter: { ...DEFAULT_FILTER },
         isProcessing: false,
-      }))
+      })
 
       if (captureUrl) URL.revokeObjectURL(captureUrl)
       if (previous?.thumbnailUrl) URL.revokeObjectURL(previous.thumbnailUrl)
       void requestPersistentStorage()
+      queueForReading([page.id])
     } catch (err) {
       if (thumbnailUrl) URL.revokeObjectURL(thumbnailUrl)
       set({ isProcessing: false })
@@ -444,140 +934,181 @@ export const useScannerStore = create<ScannerState>((set, get) => ({
     }
   },
 
-  deletePage: async (pageId) => {
-    const { currentDocumentId, documents } = get()
+  deletePages: async (pageIds) => {
+    const { currentDocumentId } = get()
     if (!currentDocumentId) return
 
-    const previousDoc = documents.find((d) => d.id === currentDocumentId)
-    const index = previousDoc?.pages.findIndex((p) => p.id === pageId) ?? -1
-    if (!previousDoc || index < 0) return
-    const page = previousDoc.pages[index]
-
-    const updatedDoc: ScanDocument = {
-      ...previousDoc,
-      pages: previousDoc.pages.filter((p) => p.id !== pageId),
-      updatedAt: Date.now(),
-    }
-
-    set({ documents: replaceDocument(documents, updatedDoc) })
-    get().setError(null)
-    try {
-      // Delete blobs first: a failure here leaves persistence untouched, and a
-      // metadata failure afterwards can be healed by re-saving the old doc.
-      await deletePageBlobs(pageId)
-      await saveDocumentMetadata(updatedDoc)
-    } catch (err) {
-      // Best-effort compensating write so the in-memory rollback below matches
-      // IndexedDB (re-puts blobs if they were deleted, restores old metadata).
-      try {
-        await saveDocument(previousDoc)
-      } catch {
-        // Persistence is down (e.g. quota) — the error toast covers it.
-      }
-      set((s) => ({ documents: replaceDocument(s.documents, previousDoc) }))
-      get().setError(
-        persistFailureError(err, () => {
-          void get().deletePage(pageId)
-        }),
+    await exclusive(async () => {
+      const previousDoc = findDocument(currentDocumentId)
+      if (!previousDoc) return
+      const removed = previousDoc.pages.flatMap((page, index) =>
+        pageIds.includes(page.id) ? [{ page, index }] : [],
       )
-      return
-    }
+      if (removed.length === 0) return
 
-    // The page's blobs stay in memory, so Undo can write them back.
-    if (page.thumbnailUrl) URL.revokeObjectURL(page.thumbnailUrl)
-    get().setError({
-      message: PAGE_DELETED_MESSAGE,
-      tone: 'info',
-      actionLabel: 'Undo',
-      retry: () => {
-        void get().restorePage(currentDocumentId, page, index)
-      },
+      const updatedDoc: ScanDocument = {
+        ...previousDoc,
+        pages: previousDoc.pages.filter((p) => !pageIds.includes(p.id)),
+        updatedAt: Date.now(),
+      }
+
+      set((s) => ({ documents: replaceDocument(s.documents, updatedDoc) }))
+      get().setError(null)
+      try {
+        // Delete blobs first: a failure here leaves persistence untouched, and a
+        // metadata failure afterwards can be healed by re-saving the old doc.
+        for (const { page } of removed) await deletePageBlobs(page.id)
+        await saveDocumentMetadata(updatedDoc)
+      } catch (err) {
+        // Best-effort compensating write so the in-memory rollback below matches
+        // IndexedDB (re-puts blobs if they were deleted, restores old metadata).
+        try {
+          await saveDocument(previousDoc)
+        } catch {
+          // Persistence is down (e.g. quota) — the error toast covers it.
+        }
+        set((s) => ({ documents: replaceDocument(s.documents, previousDoc) }))
+        get().setError(
+          persistFailureError(err, () => {
+            void get().deletePages(pageIds)
+          }),
+        )
+        return
+      }
+
+      // The pages' blobs stay in memory, so Undo can write them back.
+      for (const { page } of removed) {
+        if (page.thumbnailUrl) URL.revokeObjectURL(page.thumbnailUrl)
+      }
+      get().setError({
+        message: pagesDeletedMessage(removed.length),
+        tone: 'info',
+        actionLabel: 'Undo',
+        retry: () => {
+          void get().restorePages(currentDocumentId, removed)
+        },
+      })
     })
   },
 
-  restorePage: async (documentId, page, index) => {
-    const before = get().documents.find((d) => d.id === documentId)
-    if (!before || before.pages.some((p) => p.id === page.id)) return
+  restorePages: async (documentId, removed) => {
+    const restored = await Promise.all(
+      removed.map(async ({ page, index }) => {
+        const source = page.processedBlob
+        const thumbnailBlob =
+          page.thumbnailBlob ?? (source ? await createThumbnail(source).catch(() => null) : null)
+        const thumbnailUrl = thumbnailBlob ? URL.createObjectURL(thumbnailBlob) : null
+        return { page: { ...page, thumbnailBlob, thumbnailUrl }, index }
+      }),
+    )
 
-    let thumbnailBlob = page.thumbnailBlob
-    if (!thumbnailBlob && page.processedBlob) {
-      thumbnailBlob = await createThumbnail(page.processedBlob).catch(() => null)
-    }
-    const latest = get().documents.find((d) => d.id === documentId)
-    if (!latest) return
+    await exclusive(async () => {
+      const latest = findDocument(documentId)
+      const missing = restored.filter(({ page }) => !latest?.pages.some((p) => p.id === page.id))
+      const release = () => {
+        for (const { page } of missing) {
+          if (page.thumbnailUrl) URL.revokeObjectURL(page.thumbnailUrl)
+        }
+      }
+      if (!latest) {
+        release()
+        return
+      }
+      // Lowest index first, so each page lands where it was.
+      const pages = [...latest.pages]
+      for (const { page, index } of missing) pages.splice(Math.min(index, pages.length), 0, page)
+      const updated: ScanDocument = { ...latest, pages, updatedAt: Date.now() }
 
-    const restored: Page = {
-      ...page,
-      thumbnailBlob,
-      thumbnailUrl: thumbnailBlob ? URL.createObjectURL(thumbnailBlob) : null,
-    }
-    const pages = [...latest.pages]
-    pages.splice(Math.min(index, pages.length), 0, restored)
-    const updated: ScanDocument = { ...latest, pages, updatedAt: Date.now() }
-
-    set((s) => ({ documents: replaceDocument(s.documents, updated) }))
-    try {
-      await saveDocument(updated)
-    } catch (err) {
-      if (restored.thumbnailUrl) URL.revokeObjectURL(restored.thumbnailUrl)
-      set((s) => ({ documents: replaceDocument(s.documents, latest) }))
-      get().setError(
-        persistFailureError(err, () => {
-          void get().restorePage(documentId, page, index)
-        }),
-      )
-    }
+      set((s) => ({ documents: replaceDocument(s.documents, updated) }))
+      try {
+        await saveDocument(updated)
+      } catch (err) {
+        release()
+        set((s) => ({ documents: replaceDocument(s.documents, latest) }))
+        get().setError(
+          persistFailureError(err, () => {
+            void get().restorePages(documentId, removed)
+          }),
+        )
+      }
+    })
   },
 
   reorderPages: async (fromIndex, toIndex) => {
-    const { currentDocumentId, documents } = get()
-    if (!currentDocumentId) return
+    const { currentDocumentId } = get()
+    if (!currentDocumentId || fromIndex === toIndex) return
 
-    const previous = documents
-    const updatedDocs = documents.map((doc) => {
-      if (doc.id !== currentDocumentId) return doc
-      const pages = [...doc.pages]
+    await exclusive(async () => {
+      const previous = findDocument(currentDocumentId)
+      if (!previous?.pages[fromIndex]) return
+      const pages = [...previous.pages]
       const [moved] = pages.splice(fromIndex, 1)
       pages.splice(toIndex, 0, moved)
-      return { ...doc, pages, updatedAt: Date.now() }
-    })
+      const updated: ScanDocument = { ...previous, pages, updatedAt: Date.now() }
 
-    set({ documents: updatedDocs })
-    get().setError(null)
-    try {
-      const current = updatedDocs.find((d) => d.id === currentDocumentId)
-      if (current) await saveDocumentMetadata(current)
-    } catch (err) {
-      set({ documents: previous })
-      get().setError(
-        persistFailureError(err, () => {
-          void get().reorderPages(fromIndex, toIndex)
-        }),
-      )
-    }
+      set((s) => ({ documents: replaceDocument(s.documents, updated) }))
+      get().setError(null)
+      try {
+        await saveDocumentMetadata(updated)
+      } catch (err) {
+        set((s) => ({ documents: replaceDocument(s.documents, previous) }))
+        get().setError(
+          persistFailureError(err, () => {
+            void get().reorderPages(fromIndex, toIndex)
+          }),
+        )
+      }
+    })
   },
 
   renameDocument: async (id, rawName) => {
     const name = rawName.trim().slice(0, MAX_NAME_LENGTH)
     if (!name) return
 
-    const { draftDocument, documents } = get()
+    const { draftDocument } = get()
     if (draftDocument?.id === id) {
       set({ draftDocument: { ...draftDocument, name } })
       return
     }
-    const doc = documents.find((d) => d.id === id)
-    if (!doc || doc.name === name) return
+    await exclusive(async () => {
+      const doc = findDocument(id)
+      if (!doc || doc.name === name) return
 
-    const renamed: ScanDocument = { ...doc, name, updatedAt: Date.now() }
-    set((s) => ({ documents: replaceDocument(s.documents, renamed) }))
+      const renamed: ScanDocument = { ...doc, name, updatedAt: Date.now() }
+      set((s) => ({ documents: replaceDocument(s.documents, renamed) }))
+      try {
+        await saveDocumentMetadata(renamed)
+      } catch (err) {
+        set((s) => ({ documents: replaceDocument(s.documents, doc) }))
+        get().setError(
+          persistFailureError(err, () => {
+            void get().renameDocument(id, name)
+          }),
+        )
+      }
+    })
+  },
+
+  copyDocuments: async (ids, name) => {
+    const pages = ids.flatMap((id) => findDocument(id)?.pages ?? [])
+    if (pages.length === 0) return
+    const copy: ScanDocument = {
+      ...createEmptyDocument(),
+      name: name.trim().slice(0, MAX_NAME_LENGTH),
+      pages: pages.map((page) => ({
+        ...page,
+        id: createId(),
+        thumbnailUrl: page.thumbnailBlob ? URL.createObjectURL(page.thumbnailBlob) : null,
+      })),
+    }
     try {
-      await saveDocumentMetadata(renamed)
+      await exclusive(() => saveDocument(copy))
+      commitDocument(copy)
     } catch (err) {
-      set((s) => ({ documents: replaceDocument(s.documents, doc) }))
+      revokeThumbnails(copy)
       get().setError(
         persistFailureError(err, () => {
-          void get().renameDocument(id, name)
+          void get().copyDocuments(ids, name)
         }),
       )
     }
@@ -591,10 +1122,51 @@ export const useScannerStore = create<ScannerState>((set, get) => ({
       cropped: null,
       previewBlob: null,
       isPreviewing: false,
+      markup: null,
       workingFilter: { ...DEFAULT_FILTER },
     })
   },
 }))
+
+/** Applies a change to saved pages one by one, showing progress. */
+async function rebuildPages(
+  pageIds: string[],
+  label: string,
+  change: Parameters<typeof rebuildPage>[1],
+): Promise<void> {
+  const { setState, getState } = useScannerStore
+  if (getState().bulk || pageIds.length === 0) return
+  getState().setError(null)
+  for (const [i, id] of pageIds.entries()) {
+    setState({ bulk: { label, current: i + 1, total: pageIds.length } })
+    try {
+      await rebuildPage(id, change)
+    } catch (err) {
+      setState({ bulk: null })
+      // Only the pages not done yet: rotating twice would undo the first ones.
+      getState().setError(
+        persistFailureError(err, () => {
+          void rebuildPages(pageIds.slice(i), label, change)
+        }),
+      )
+      return
+    }
+  }
+  setState({ bulk: null })
+}
+
+// Background reading waits while the user is busy; pick it up when they aren't.
+useScannerStore.subscribe((state, previous) => {
+  if (
+    state.step !== previous.step ||
+    state.processingCount !== previous.processingCount ||
+    state.isImporting !== previous.isImporting ||
+    state.bulk !== previous.bulk ||
+    state.settings !== previous.settings
+  ) {
+    void readInBackground()
+  }
+})
 
 /**
  * Pages saved before thumbnails were stored only have their full-size image.
@@ -608,7 +1180,9 @@ async function backfillThumbnails(): Promise<void> {
   const missing = useScannerStore
     .getState()
     .documents.flatMap((d) => d.pages)
-    .flatMap((p) => (!p.thumbnailBlob && p.processedBlob ? [{ id: p.id, source: p.processedBlob }] : []))
+    .flatMap((p) =>
+      !p.thumbnailBlob && p.processedBlob ? [{ id: p.id, source: p.processedBlob }] : [],
+    )
 
   for (const { id, source } of missing) {
     try {
@@ -616,19 +1190,17 @@ async function backfillThumbnails(): Promise<void> {
       const thumbnailBlob = await createThumbnail(source)
       if (!pageExists(id)) continue
       await saveThumbnail(id, thumbnailBlob)
-      const thumbnailUrl = URL.createObjectURL(thumbnailBlob)
-      useScannerStore.setState((s) => ({
-        documents: s.documents.map((doc) =>
-          doc.pages.some((p) => p.id === id)
-            ? {
-                ...doc,
-                pages: doc.pages.map((p) =>
-                  p.id === id ? { ...p, thumbnailBlob, thumbnailUrl } : p,
-                ),
-              }
-            : doc,
-        ),
-      }))
+      await exclusive(async () => {
+        const found = findPage(id)
+        if (!found || found.page.thumbnailUrl) return
+        const thumbnailUrl = URL.createObjectURL(thumbnailBlob)
+        commitDocument({
+          ...found.doc,
+          pages: found.doc.pages.map((p) =>
+            p.id === id ? { ...p, thumbnailBlob, thumbnailUrl } : p,
+          ),
+        })
+      })
     } catch {
       // Keep the placeholder; the next launch tries again.
     }
@@ -637,14 +1209,17 @@ async function backfillThumbnails(): Promise<void> {
 
 export async function removeDocument(id: string): Promise<void> {
   try {
-    await deleteDocument(id)
-    const doc = useScannerStore.getState().documents.find((d) => d.id === id)
-    if (doc) revokeThumbnails(doc)
-    useScannerStore.setState((state) => ({
-      documents: state.documents.filter((d) => d.id !== id),
-      currentDocumentId: state.currentDocumentId === id ? null : state.currentDocumentId,
-      step: state.currentDocumentId === id ? 'home' : state.step,
-    }))
+    await exclusive(async () => {
+      await deleteDocument(id)
+      removedDocumentIds.add(id)
+      const doc = findDocument(id)
+      if (doc) revokeThumbnails(doc)
+      useScannerStore.setState((state) => ({
+        documents: state.documents.filter((d) => d.id !== id),
+        currentDocumentId: state.currentDocumentId === id ? null : state.currentDocumentId,
+        step: state.currentDocumentId === id ? 'home' : state.step,
+      }))
+    })
   } catch (err) {
     useScannerStore.getState().setError(
       persistFailureError(err, () => {

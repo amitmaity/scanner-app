@@ -1,4 +1,5 @@
 import { useRef, useState, type ReactNode } from 'react'
+import { Icon } from './Icon'
 
 interface ToolbarProps {
   title: string
@@ -61,8 +62,8 @@ export function Toolbar({ title, onBack, onRename, maxTitleLength, rightAction }
           aria-label={`Rename ${title}`}
         >
           <span className="toolbar-title-text">{title}</span>
-          <span className="toolbar-title-edit" aria-hidden="true">
-            ✎
+          <span className="toolbar-title-edit">
+            <Icon name="rename" size={16} />
           </span>
         </button>
       </h1>
@@ -75,8 +76,13 @@ export function Toolbar({ title, onBack, onRename, maxTitleLength, rightAction }
     <header className="toolbar">
       <div className="toolbar-left">
         {onBack && (
-          <button type="button" className="btn btn-ghost" onClick={onBack} aria-label="Back">
-            ←
+          <button
+            type="button"
+            className="btn btn-icon btn-clear"
+            onClick={onBack}
+            aria-label="Back"
+          >
+            <Icon name="back" />
           </button>
         )}
       </div>
