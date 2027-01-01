@@ -16,6 +16,10 @@ dist-ssr
 # OpenCV.js is downloaded via postinstall (~10MB)
 public/opencv/opencv.js
 
+# Copied from node_modules via postinstall
+public/tesseract
+public/pdfjs
+
 # Editor
 .vscode/*
 !.vscode/extensions.json

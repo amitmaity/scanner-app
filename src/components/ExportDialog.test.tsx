@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { DEFAULT_FILTER, type Page } from '../types'
+import { DEFAULT_SETTINGS, type Settings } from '../lib/settings'
+import { makePage, makeText } from '../test/fixtures'
 
 vi.mock('../lib/export', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../lib/export')>()
@@ -17,16 +18,8 @@ vi.mock('../lib/export', async (importOriginal) => {
 import { buildImages, buildPdf, canShareFormat, downloadFiles, shareFiles } from '../lib/export'
 import { ExportDialog } from './ExportDialog'
 
-const page: Page = {
-  id: 'p1',
-  originalBlob: new Blob(['o']),
-  corners: [],
-  filter: { ...DEFAULT_FILTER },
-  processedBlob: new Blob(['p']),
-  thumbnailBlob: null,
-  thumbnailUrl: null,
-  createdAt: 1,
-}
+const page = makePage('p1')
+const readPage = makePage('p1', { text: makeText('Hello') })
 const pdfFile = { blob: new Blob(['%PDF']), name: 'scan.pdf' }
 
 function deferred<T>() {
@@ -37,9 +30,20 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
-function setup(documentName = 'Scan 25/11/2026, 13:42') {
+const onRecognize = vi.fn()
+
+function setup(documentName = 'Scan 25/11/2026, 13:42', settings: Partial<Settings> = {}) {
   const onClose = vi.fn()
-  render(<ExportDialog pages={[page]} documentName={documentName} onClose={onClose} />)
+  render(
+    <ExportDialog
+      pages={[page]}
+      documentName={documentName}
+      settings={{ ...DEFAULT_SETTINGS, ...settings }}
+      onSettingsChange={vi.fn()}
+      onRecognize={onRecognize}
+      onClose={onClose}
+    />,
+  )
   return onClose
 }
 
@@ -47,6 +51,7 @@ describe('ExportDialog', () => {
   beforeEach(() => {
     vi.mocked(buildPdf).mockReset().mockResolvedValue(pdfFile)
     vi.mocked(buildImages).mockReset()
+    onRecognize.mockReset().mockResolvedValue([readPage])
     vi.mocked(downloadFiles).mockReset().mockResolvedValue()
     vi.mocked(shareFiles).mockReset().mockResolvedValue()
     vi.mocked(canShareFormat).mockReset().mockReturnValue(false)
@@ -63,7 +68,13 @@ describe('ExportDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Download' }))
 
     await waitFor(() => expect(onClose).toHaveBeenCalled())
-    expect(buildPdf).toHaveBeenCalledWith([page], 'Scan 25-11-2026, 13-42', expect.any(Function))
+    // The text is read first, so the PDF can be searched.
+    expect(buildPdf).toHaveBeenCalledWith(
+      [readPage],
+      'Scan 25-11-2026, 13-42',
+      { pageSize: 'a4', quality: 'best', searchable: true },
+      expect.any(Function),
+    )
     expect(downloadFiles).toHaveBeenCalledWith([pdfFile])
   })
 
@@ -79,6 +90,58 @@ describe('ExportDialog', () => {
 
     await act(async () => pending.resolve(pdfFile))
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1))
+  })
+
+  it('still exports when the text cannot be read, and says so', async () => {
+    onRecognize.mockRejectedValue(new Error('offline'))
+    const onClose = setup()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Download' }))
+
+    expect(await screen.findByText(/isn’t searchable/)).toBeInTheDocument()
+    expect(downloadFiles).toHaveBeenCalledWith([pdfFile])
+    expect(vi.mocked(buildPdf).mock.calls[0][2]).toMatchObject({ searchable: false })
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('can be cancelled while text is being read', async () => {
+    onRecognize.mockImplementation(
+      (_ids, { signal }: { signal: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason))
+        }),
+    )
+    const onClose = setup()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Download' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    // Back to the options, with nothing exported and nothing to apologise for.
+    expect(await screen.findByRole('button', { name: 'Download' })).toBeEnabled()
+    expect(buildPdf).not.toHaveBeenCalled()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('does not read text when the PDF needn’t be searchable', async () => {
+    const onClose = setup('Scan', { searchablePdf: false })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Download' }))
+
+    await waitFor(() => expect(onClose).toHaveBeenCalled())
+    expect(onRecognize).not.toHaveBeenCalled()
+  })
+
+  it('exports the text alone', async () => {
+    const onClose = setup('Notes')
+
+    fireEvent.click(screen.getByLabelText('Text only'))
+    fireEvent.click(screen.getByRole('button', { name: 'Download' }))
+
+    await waitFor(() => expect(onClose).toHaveBeenCalled())
+    expect(vi.mocked(downloadFiles).mock.calls[0][0]).toEqual([
+      expect.objectContaining({ name: 'Notes.txt' }),
+    ])
   })
 
   it('closes on Escape when idle', () => {

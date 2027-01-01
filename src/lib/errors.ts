@@ -12,6 +12,8 @@ export type ScannerErrorCode =
   | 'EXPORT_FAILED'
   | 'PERSIST_FAILED'
   | 'EDIT_FAILED'
+  | 'OCR_FAILED'
+  | 'IMPORT_FAILED'
 
 export const ERROR_MESSAGES: Record<ScannerErrorCode, string> = {
   OPENCV_LOAD_FAILED: 'Could not load scanning tools. Check your connection and try again.',
@@ -28,6 +30,8 @@ export const ERROR_MESSAGES: Record<ScannerErrorCode, string> = {
   EXPORT_FAILED: 'Export failed. Please try again.',
   PERSIST_FAILED: 'Could not save your changes. Please try again.',
   EDIT_FAILED: 'Could not open this page for editing. Please try again.',
+  OCR_FAILED: 'Could not read the text. Check your connection and try again.',
+  IMPORT_FAILED: 'Could not import this file.',
 }
 
 /** A toast. Errors by default; `tone: 'info'` is for notices such as "Page deleted". */

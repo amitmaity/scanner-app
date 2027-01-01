@@ -1,6 +1,6 @@
 /** Canvas, Blob and pixel helpers for the main thread. */
 import type { RawImage } from './cv/protocol'
-
+import { encodeCanvas } from './encode'
 
 /** JPEG quality for a page's final image — the only lossy encode after capture. */
 export const OUTPUT_JPEG_QUALITY = 0.92
@@ -46,6 +46,17 @@ export function scaleToFit(source: ImageSource, maxSide = Infinity): HTMLCanvasE
   return canvas
 }
 
+/** The video's current frame, no larger than `maxSide`. */
+export function scaleVideoFrame(video: HTMLVideoElement, maxSide: number): HTMLCanvasElement {
+  const scale = Math.min(1, maxSide / Math.max(video.videoWidth, video.videoHeight))
+  const canvas = createCanvas(
+    Math.max(1, Math.round(video.videoWidth * scale)),
+    Math.max(1, Math.round(video.videoHeight * scale)),
+  )
+  get2d(canvas, { willReadFrequently: true }).drawImage(video, 0, 0, canvas.width, canvas.height)
+  return canvas
+}
+
 export async function blobToImage(blob: Blob): Promise<HTMLImageElement> {
   const url = URL.createObjectURL(blob)
   try {
@@ -67,13 +78,7 @@ export function canvasToBlob(
   type = 'image/jpeg',
   quality = OUTPUT_JPEG_QUALITY,
 ): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    canvas.toBlob(
-      (blob) => (blob ? resolve(blob) : reject(new Error('Failed to create blob'))),
-      type,
-      quality,
-    )
-  })
+  return encodeCanvas(canvas, type, quality)
 }
 
 export interface NormalizedImage {

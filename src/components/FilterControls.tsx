@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
-import type { FilterMode, FilterSettings } from '../types'
+import type { FilterSettings } from '../types'
+import { FILTER_MODES } from './filterModes'
 
 interface FilterControlsProps {
   filter: FilterSettings
@@ -8,6 +9,8 @@ interface FilterControlsProps {
   onApply: () => void
   onSave: () => void
   onRetake: () => void
+  /** Leaves an edit without saving it. */
+  onCancel: () => void
   onBackToCrop: () => void
   /** Re-editing a saved page rather than adding a new one. */
   isEditing: boolean
@@ -19,13 +22,6 @@ interface FilterControlsProps {
 
 /** Slider changes refresh the preview once the value settles for this long. */
 export const SLIDER_APPLY_DELAY_MS = 250
-
-const MODES: { id: FilterMode; label: string }[] = [
-  { id: 'auto', label: 'Auto' },
-  { id: 'color', label: 'Color' },
-  { id: 'grayscale', label: 'Gray' },
-  { id: 'blackwhite', label: 'B&W' },
-]
 
 const SLIDERS: { key: 'brightness' | 'contrast'; label: string }[] = [
   { key: 'brightness', label: 'Brightness' },
@@ -39,6 +35,7 @@ export function FilterControls({
   onApply,
   onSave,
   onRetake,
+  onCancel,
   onBackToCrop,
   isEditing,
   isProcessing,
@@ -84,8 +81,13 @@ export function FilterControls({
   return (
     <div className="enhance-screen">
       <div className="enhance-header">
-        <button type="button" className="btn btn-ghost" onClick={onRetake} disabled={isProcessing}>
-          Retake
+        <button
+          type="button"
+          className="btn btn-ghost"
+          onClick={isEditing ? onCancel : onRetake}
+          disabled={isProcessing}
+        >
+          {isEditing ? 'Cancel' : 'Retake'}
         </button>
         <h2>Enhance</h2>
         <button type="button" className="btn btn-primary" onClick={onSave} disabled={isProcessing}>
@@ -107,7 +109,7 @@ export function FilterControls({
       </div>
 
       <div className="filter-modes">
-        {MODES.map((mode) => (
+        {FILTER_MODES.map((mode) => (
           <button
             key={mode.id}
             type="button"

@@ -9,6 +9,7 @@ function canvas(width: number, height: number): HTMLCanvasElement {
 }
 
 vi.mock('./cv/client', () => ({ filterImage: vi.fn() }))
+vi.mock('./strokes', () => ({ applyStrokes: vi.fn(async (c: HTMLCanvasElement) => c) }))
 
 vi.mock('./image', () => ({
   canvasToRaw: vi.fn((c: HTMLCanvasElement) => ({
@@ -30,6 +31,7 @@ vi.mock('./image', () => ({
 import { filterImage } from './cv/client'
 import { canvasToRaw, scaleToFit } from './image'
 import { renderPage } from './filters'
+import { applyStrokes } from './strokes'
 
 describe('renderPage', () => {
   beforeEach(() => {
@@ -66,15 +68,26 @@ describe('renderPage', () => {
   it('renders previews from a downscaled copy', async () => {
     const source = canvas(3200, 2400)
 
-    await renderPage(source, { ...DEFAULT_FILTER, mode: 'auto' }, 1600)
+    await renderPage(source, { ...DEFAULT_FILTER, mode: 'auto' }, { maxSide: 1600 })
 
     expect(scaleToFit).toHaveBeenCalledWith(source, 1600)
     expect(canvasToRaw).toHaveBeenCalledWith(expect.objectContaining({ width: 1600, height: 1200 }))
   })
 
-  it('rotates before filtering, swapping width and height', async () => {
-    await renderPage(canvas(200, 100), { ...DEFAULT_FILTER, mode: 'grayscale', rotation: 90 })
+  it('rotates last, so strokes stay in page coordinates', async () => {
+    const strokes = [{ tool: 'pen' as const, color: '#000', size: 0.01, points: [{ x: 0, y: 0 }] }]
 
-    expect(canvasToRaw).toHaveBeenCalledWith(expect.objectContaining({ width: 100, height: 200 }))
+    const result = await renderPage(
+      canvas(200, 100),
+      { ...DEFAULT_FILTER, mode: 'grayscale', rotation: 90 },
+      { strokes },
+    )
+
+    expect(applyStrokes).toHaveBeenCalledWith(
+      expect.objectContaining({ width: 200, height: 100 }),
+      strokes,
+    )
+    expect(result.width).toBe(100)
+    expect(result.height).toBe(200)
   })
 })

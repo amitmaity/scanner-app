@@ -13,7 +13,14 @@ function setup() {
   const onCornersChange = vi.fn()
   render(
     <CropEditor
-      capture={{ blob: new Blob(), imageUrl: 'blob:img', width: 1000, height: 800, corners }}
+      capture={{
+        blob: new Blob(),
+        imageUrl: 'blob:img',
+        width: 1000,
+        height: 800,
+        corners,
+        mode: 'document',
+      }}
       onCornersChange={onCornersChange}
       onConfirm={vi.fn()}
       onCancel={vi.fn()}
